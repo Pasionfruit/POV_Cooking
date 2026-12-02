@@ -1218,6 +1218,51 @@ function migrateMealPlansToSundayWeeks() {
   })
 }
 
+// Read-only "what do I cook today" for other tools of the owner's (the Tasks page's local server).
+// It authenticates with a static SERVICE_TOKEN instead of a login session, and can read nothing but
+// one day of the meal plan. Off (404) unless SERVICE_TOKEN is set. The plan belongs to
+// SERVICE_USER_ID, or to the first admin when that is unset.
+const SERVICE_TOKEN = process.env.SERVICE_TOKEN || ''
+
+function serviceTokenMatches(header) {
+  const given = Buffer.from(header.startsWith('Bearer ') ? header.slice(7).trim() : '')
+  const wanted = Buffer.from(SERVICE_TOKEN)
+  return given.length === wanted.length && crypto.timingSafeEqual(given, wanted)
+}
+
+app.get('/service/meal-plan/day', (req, res) => {
+  if (!SERVICE_TOKEN) return res.status(404).json({ error: 'Not found' })
+  if (!serviceTokenMatches(req.headers.authorization || '')) return res.status(401).json({ error: 'Bad service token' })
+
+  const date = String(req.query.date || dateKey(new Date()))
+  if (!WEEK_START_RE.test(date)) return res.status(400).json({ error: 'date (YYYY-MM-DD) expected' })
+  const day = new Date(`${date}T00:00:00`)
+  if (Number.isNaN(day.getTime())) return res.status(400).json({ error: 'date (YYYY-MM-DD) expected' })
+
+  const owner = process.env.SERVICE_USER_ID
+    ? users.findById(process.env.SERVICE_USER_ID)
+    : users.all().find((u) => u.role === 'admin')
+  if (!owner) return res.status(404).json({ error: 'No meal plan owner found' })
+
+  // Weeks start on Sunday and days are keyed 0 (Sunday) to 6, as the Meal Plan page saves them.
+  const weekStart = new Date(day)
+  weekStart.setDate(day.getDate() - day.getDay())
+  const plan = mealplans.find((p) => scopedTo(owner)(p) && p.weekStart === dateKey(weekStart))
+
+  const meals = (sanitizeDays(plan?.days)[String(day.getDay())] || []).map((entry) => {
+    if (typeof entry !== 'string') return { id: null, title: entry.text, recipeId: null }
+    const recipe = recipes.findById(entry)
+    return {
+      id: entry,
+      recipeId: entry,
+      title: recipe?.title || 'Recipe',
+      prepTimeMinutes: recipe?.prepTimeMinutes ?? null,
+      cookTimeMinutes: recipe?.cookTimeMinutes ?? null,
+    }
+  })
+  res.json({ date, meals })
+})
+
 app.get('/meal-plan', authMiddleware, (req, res) => {
   const { weekStart } = req.query
   if (!WEEK_START_RE.test(weekStart || '')) return res.status(400).json({ error: 'weekStart (YYYY-MM-DD) required' })
